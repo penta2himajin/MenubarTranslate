@@ -437,7 +437,6 @@ public final class LlamaEngine: TranslationEngine, @unchecked Sendable {
     }
 
     /// Decode token pieces as one UTF-8 byte stream.
-    /// Decode token pieces as one UTF-8 byte stream.
     ///
     /// A byte-level BPE token may carry only part of a multi-byte scalar (Hy-MT3 splits
     /// kanji often). Decoding each piece independently makes `String(bytes:encoding:)`
@@ -544,11 +543,22 @@ public final class LlamaEngine: TranslationEngine, @unchecked Sendable {
         defer { llama_sampler_free(chain) }
 
         if family == .hunyuan, SamplingProfile.current == .modelCard {
-            llama_sampler_chain_add(chain, llama_sampler_init_temp(0.7))
-            llama_sampler_chain_add(chain, llama_sampler_init_top_p(0.6, 1))
-            llama_sampler_chain_add(chain, llama_sampler_init_top_k(20))
-            llama_sampler_chain_add(chain, llama_sampler_init_penalties(64, 1.05, 0.0, 0.0))
-            llama_sampler_chain_add(chain, llama_sampler_init_dist(0xCAFE))
+            for step in HyMTSampling.modelCard18B {
+                switch step {
+                case .penalties(let lastN, let repeatPenalty, let frequency, let presence):
+                    llama_sampler_chain_add(
+                        chain,
+                        llama_sampler_init_penalties(lastN, repeatPenalty, frequency, presence))
+                case .temperature(let value):
+                    llama_sampler_chain_add(chain, llama_sampler_init_temp(value))
+                case .topK(let value):
+                    llama_sampler_chain_add(chain, llama_sampler_init_top_k(value))
+                case .topP(let value, let minKeep):
+                    llama_sampler_chain_add(chain, llama_sampler_init_top_p(value, Int(minKeep)))
+                case .distribution(let seed):
+                    llama_sampler_chain_add(chain, llama_sampler_init_dist(seed))
+                }
+            }
         } else {
             // Gemma3 always; Hy-MT2 under MBT_SAMPLING=greedy.
             llama_sampler_chain_add(chain, llama_sampler_init_greedy())
