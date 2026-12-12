@@ -437,16 +437,32 @@ public final class LlamaEngine: TranslationEngine, @unchecked Sendable {
     }
 
     /// Decode token pieces as one UTF-8 byte stream.
+    /// Decode token pieces as one UTF-8 byte stream.
+    ///
+    /// A byte-level BPE token may carry only part of a multi-byte scalar (Hy-MT3 splits
+    /// kanji often). Decoding each piece independently makes `String(bytes:encoding:)`
+    /// return nil and silently drops the character — マルチモーダル became マルチモル,
+    /// のぞみ became ノミ. Accumulate first, decode once.
     private func detokenize(_ vocab: OpaquePointer?, _ outputTokens: [llama_token]) -> String {
-        var output = ""
-        var buf = [CChar](repeating: 0, count: 256)
+        var bytes = Data()
+        bytes.reserveCapacity(outputTokens.count * 4)
         for tok in outputTokens {
-            let n = llama_token_to_piece(vocab, tok, &buf, Int32(buf.count), 0, false)
-            if n > 0 {
-                output += String(bytes: buf.prefix(Int(n)).map { UInt8(bitPattern: $0) }, encoding: .utf8) ?? ""
-            }
+            bytes.append(tokenPiece(vocab, tok))
         }
-        return output
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    /// One token's raw bytes. A negative return from `llama_token_to_piece` is the
+    /// required buffer size; retry once at that size instead of dropping the token.
+    private func tokenPiece(_ vocab: OpaquePointer?, _ tok: llama_token) -> Data {
+        var buf = [CChar](repeating: 0, count: 16)
+        var n = llama_token_to_piece(vocab, tok, &buf, Int32(buf.count), 0, false)
+        if n < 0 {
+            buf = [CChar](repeating: 0, count: Int(-n))
+            n = llama_token_to_piece(vocab, tok, &buf, Int32(buf.count), 0, false)
+        }
+        guard n > 0 else { return Data() }
+        return Data(buf.prefix(Int(n)).map { UInt8(bitPattern: $0) })
     }
 
     private func runInference(
@@ -566,17 +582,8 @@ public final class LlamaEngine: TranslationEngine, @unchecked Sendable {
             pos += 1
         }
 
-        // Detokenize (b9878: llama_token_to_piece takes llama_vocab*).
-        var output = ""
-        var buf = [CChar](repeating: 0, count: 256)
-        for tok in outputTokens {
-            let n = llama_token_to_piece(vocab, tok, &buf, Int32(buf.count), 0, false)
-            if n > 0 {
-                output += String(bytes: buf.prefix(Int(n)).map { UInt8(bitPattern: $0) }, encoding: .utf8) ?? ""
-            }
-        }
-
-        return stripArtifacts(output, family: family)
+        // Detokenize as one byte stream: a character may span tokens.
+        return stripArtifacts(detokenize(vocab, outputTokens), family: family)
     }
 
     // MARK: - Helpers
