@@ -110,6 +110,13 @@ final class ResidencyManager {
         evaluateEviction()
     }
 
+    /// User-intent release (Choose Model…, ADR 0012): `ready → evicting` so the caller can
+    /// swap engines. No-op unless weights are `ready`. Never loads (ADR 0004).
+    func requestUserRelease() {
+        guard lifecycle.state == .ready else { return }
+        evict(reason: .userIntent)
+    }
+
     /// Handle a pressure transition. Updates the orthogonal pressure level and its
     /// bookkeeping, may schedule/perform eviction, and **never** loads (ADR 0004).
     private func pressureChanged(_ level: PressureLevel) {

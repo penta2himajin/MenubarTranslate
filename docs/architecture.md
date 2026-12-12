@@ -13,9 +13,19 @@ with more permissive residency.
 
 ## Inference core
 
-Gemma 4 E2B, GGUF `q4_0` from Google's QAT build (~3.35 GB disk), on a
-llama.cpp / Metal runtime (ADR 0009). The model is Dense, which shapes the whole
-memory strategy.
+The **default checkpoint** is Gemma 4 E2B, GGUF `q4_0` from Google's QAT build
+(~3.35 GB disk), on a llama.cpp / Metal runtime (ADR 0009). The model is Dense, which
+shapes the whole memory strategy.
+
+Model choice is a **catalog**, not a filename baked into the resolver (ADR 0012).
+`ModelCatalog` pins each supported GGUF (repository, revision, SHA-256, size, license)
+and `ModelCatalog.defaultModel` is the single line that picks the default.
+`LlamaEngine` classifies `general.architecture` / `general.basename` into a
+`ModelFamily` once at load, selects the wire format from the checkpoint's own BOS token
+or chat template (`HunyuanDialect`), and refuses metadata it cannot classify rather than
+falling through to the Gemma prompt. Hy-MT3 1.8B (`Q4_K_M`, Apache 2.0) is the second
+catalog entry; whether it becomes the default is an open measurement (ADR 0012).
+The same mechanism covers Gemma 3 / TranslateGemma and MiLMMT without engine branches.
 
 Weights are mapped file-backed, so what the OS charges against the process is
 not the weights but the KV cache: 174.9 MB of `phys_footprint` at `n_ctx = 1024`,
@@ -60,14 +70,19 @@ already downloaded (download done ahead of time while `Normal`).
 ## App layer
 
 The core stays SwiftUI-free. `AppRuntime` is the public facade (translate, tick,
-snapshot/onChange), `AppViewModel` (@Observable, Observation only) sits on top for
-binding, and the `MenubarTranslateApp` target (`app/`, macOS 15) owns everything
-OS-facing: the `MenuBarExtra` shell, a 1 s tick loop driving idle-timeout, and the
-Translation-framework wiring — `LanguageAvailability` probes feed the ADR 0006
+snapshot/onChange, `replacePrimaryEngine`), `AppViewModel` (@Observable, Observation
+only) sits on top for binding, and the `MenubarTranslateApp` target (`app/`, macOS 15)
+owns everything OS-facing: the `MenuBarExtra` shell, a 1 s tick loop driving idle-timeout,
+and the Translation-framework wiring — `LanguageAvailability` probes feed the ADR 0006
 capability gate, and live `TranslationSession`s are handed to the core through
 `OSTranslationEngine`'s closure seams. The shipping runtime is llama.cpp/GGUF
-and the model is Gemma 4 E2B (ADR 0009); MLX is retained for development and
-quantization experiments, not as a shipping path.
+(ADR 0009); MLX is retained for development and quantization experiments, not as a
+shipping path.
+
+The gear menu exposes **Installed Models**, **Choose Model…** and **Use Default Model**
+(ADR 0012). A choice is user intent: the runtime evicts the resident weights and swaps
+the engine **without loading it**; the next translation loads the new checkpoint. That
+preserves ADR 0004's asymmetry — no pressure or timeout path can trigger a load.
 
 ## Known upstream issues
 
@@ -87,6 +102,13 @@ the suite reports, so a fully green run can still surface as `exited with unexpe
 signal code 6`. **Read the `Test run with N tests ... passed` line, not the process
 exit status.** Re-check this when the pin in `scripts/build-llama-xcframework.sh`
 moves; the workarounds can go once upstream fixes the destructor.
+
+**Hy-MT3 loads with a noisy b9878 warning flood.** The Hy-MT3 tokenizer marks hundreds of
+`<｜hy_place▁holder▁no▁N｜>` control tokens, and b9878 prints one `control token … is not
+marked as EOG` line per token plus `special_eos_id is not in special_eog_ids` during
+load. The EOG list still contains the real EOS (120020) and decoding stops there, so the
+output is unaffected; the cost is several hundred stderr lines on every load. Filter
+them if the log noise becomes a problem — do not treat the warning as a decode failure.
 
 **`default.metallib` is required by MLX and resolved from the working directory.**
 The tracked `default.metallib` at the repo root holds MLX's Metal kernels. Without
@@ -113,7 +135,7 @@ working without it, so a llama-only smoke test will not catch the breakage.
 ## Open questions
 
 Several choices rest on measurements not yet done on real hardware. See
-`docs/validation.md`; results there may reopen ADR 0001 or 0006.
+`docs/validation.md`; results there may reopen ADR 0001, 0006 or 0012.
 
 The implementation language and toolchain are **settled**: native Swift + SwiftUI via
 SwiftPM (ADR 0007).

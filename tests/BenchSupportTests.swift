@@ -203,14 +203,16 @@ struct BenchSupportTests {
     }
 
     // ── (11) Config matrix: missing artifacts produce skipped entries ─────────
-    // The matrix is hard-coded to 10 configs; all yield a non-nil skippedReason when
-    // the existence closure always returns false.
+    // The matrix is an inventory: the original ten configs plus Hy-MT3 (ADR 0012),
+    // all of which yield a non-nil skippedReason when the existence closure is false.
 
-    @Test("buildBenchConfigMatrix with all missing artifacts yields 10 skipped entries")
+    @Test("buildBenchConfigMatrix with all missing artifacts yields 11 skipped entries")
     func configMatrixAllMissingSkipped() {
         let configs = buildBenchConfigMatrix(artifactExists: { _ in false })
-        #expect(configs.count == 10,
-                "matrix must contain exactly 10 configs; got \(configs.count)")
+        #expect(configs.count == 11,
+                "matrix must contain exactly 11 configs; got \(configs.count)")
+        #expect(configs.contains { $0.name == "hymt3-1.8b-gguf" },
+                "Hy-MT3 must be a first-class bench config, not an env-var hack")
         for cfg in configs {
             #expect(cfg.skippedReason != nil,
                     "config '\(cfg.name)' must be skipped when its artifact is absent")

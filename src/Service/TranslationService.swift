@@ -24,7 +24,7 @@ struct TranslationBatchOutcome: Sendable, Equatable {
 /// same context; that adapter ships with the engine/UI milestone.
 @MainActor
 final class TranslationService {
-    private let engine: TranslationEngine
+    private var engine: TranslationEngine
     private let residency: ResidencyManager
     private let networkGuard: NetworkGuard
 
@@ -44,6 +44,24 @@ final class TranslationService {
         self.networkGuard = networkGuard
         residency.onEvent = { [weak self] event in self?.events.append(event) }
         residency.onEvict = { [weak self] in self?.evictionPending = true }
+    }
+
+    /// Swap the primary engine after draining in-flight work and releasing resident
+    /// weights (Choose Model…, ADR 0012). Does not load the new engine — the next
+    /// translate is user intent (ADR 0004).
+    func replaceEngine(_ newEngine: TranslationEngine) async {
+        let previous = translateTail
+        let work = Task { @MainActor in
+            await previous.value
+            self.residency.requestUserRelease()
+            await self.drainEviction()
+            // If the policy had nothing to release (already unloaded), still drop any
+            // weights the old engine holds outside the lifecycle's knowledge.
+            await self.engine.evict()
+            self.engine = newEngine
+        }
+        translateTail = Task { await work.value }
+        await work.value
     }
 
     /// Translate `text` in `direction`. Loads on demand (user intent), infers, records use,

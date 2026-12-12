@@ -1,3 +1,5 @@
+import Foundation
+
 /// The public language-pair type used across the engine seam. Keeps the generated
 /// `Direction` enum internal; callers in separate targets reference only `LanguagePair`.
 public struct LanguagePair: Sendable, Equatable {
@@ -66,10 +68,17 @@ extension TranslationEngine {
 }
 
 /// Errors an engine may raise on the translation path.
-public enum TranslationEngineError: Error, Equatable {
+public enum TranslationEngineError: Error, Equatable, LocalizedError {
     /// `translate` was called before `load`.
     case notLoaded
     /// The engine is not available in this build/configuration (e.g. the native engine
     /// targets are excluded, or required weights are missing).
     case unavailable(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .notLoaded: return "model is not loaded"
+        case .unavailable(let message): return message
+        }
+    }
 }

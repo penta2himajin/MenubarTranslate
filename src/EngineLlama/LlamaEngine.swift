@@ -22,6 +22,42 @@ public enum LlamaPrefill {
 #if canImport(llama)
 import llama
 
+/// Reads a GGUF's metadata without loading weights.
+///
+/// Choose Model… calls this before persisting a path: a checkpoint whose family cannot
+/// be classified must be rejected at selection time, not at the first translation (which
+/// would leave a broken preference surviving relaunches).
+///
+/// `gguf_init_from_file(no_alloc: true)` parses the header only — no tensors, no Metal
+/// buffers, no vocabulary allocation.
+public enum LlamaModelInspector {
+    public static func family(at path: String) throws -> ModelFamily {
+        guard FileManager.default.fileExists(atPath: path) else {
+            throw TranslationEngineError.unavailable("model file not found at \(path)")
+        }
+        var params = gguf_init_params()
+        params.no_alloc = true
+        params.ctx = nil
+        guard let gguf = gguf_init_from_file(path, params) else {
+            throw TranslationEngineError.unavailable("not a readable GGUF file: \(path)")
+        }
+        defer { gguf_free(gguf) }
+
+        func meta(_ key: String) -> String? {
+            let id = gguf_find_key(gguf, key)
+            guard id >= 0, let value = gguf_get_val_str(gguf, id) else { return nil }
+            return String(cString: value)
+        }
+
+        let metadata = ModelMetadata(
+            architecture: meta("general.architecture") ?? "",
+            name: meta("general.basename") ?? meta("general.name") ?? "",
+            chatTemplate: meta("tokenizer.chat_template")
+        )
+        return try ModelFamily.detect(metadata)
+    }
+}
+
 /// llama.cpp / Metal inference backend.
 ///
 /// Weight-level residency (ADR 0002): `load()`/`evict()` move only the model +
@@ -39,6 +75,10 @@ public final class LlamaEngine: TranslationEngine, @unchecked Sendable {
     private var model: OpaquePointer? = nil   // llama_model*
     private var ctx: OpaquePointer? = nil     // llama_context*
     private var lastPromptTokens: [llama_token] = []
+    /// Classified once at load. `nil` means not loaded.
+    private var family: ModelFamily?
+    /// Hy-MT wire format, chosen from the checkpoint's BOS token / chat template.
+    private var hunyuanDialect: HunyuanDialect = .startOfText
     private var nCtx: Int = 4096
     private var nCtxSeq: Int = 4096
     private var nBatch: Int = 512
@@ -71,6 +111,29 @@ public final class LlamaEngine: TranslationEngine, @unchecked Sendable {
                     cont.resume(throwing: TranslationEngineError.unavailable(
                         "llama_model_load_from_file failed for \(self.modelPath)"))
                     return
+                }
+
+                // Classify the checkpoint before allocating a context. An unknown
+                // family used to fall through to the Gemma prompt and produce
+                // confident nonsense; refuse instead (ADR 0012).
+                let metadata = self.metadata(of: m)
+                let detected: ModelFamily
+                do {
+                    detected = try ModelFamily.detect(metadata)
+                } catch {
+                    llama_model_free(m)
+                    let message = (error as? LocalizedError)?.errorDescription
+                        ?? String(describing: error)
+                    cont.resume(throwing: TranslationEngineError.unavailable(message))
+                    return
+                }
+                self.family = detected
+                if detected == .hunyuan {
+                    let vocab = llama_model_get_vocab(m)
+                    let bos = llama_vocab_bos(vocab)
+                    let bosText = bos < 0 ? nil : llama_vocab_get_text(vocab, bos).map { String(cString: $0) }
+                    self.hunyuanDialect = HunyuanDialect(
+                        bosToken: bosText, chatTemplate: metadata.chatTemplate)
                 }
 
                 var cparams = llama_context_default_params()
@@ -146,9 +209,32 @@ public final class LlamaEngine: TranslationEngine, @unchecked Sendable {
                 if let c = self.ctx { llama_free(c); self.ctx = nil }
                 if let m = self.model { llama_model_free(m); self.model = nil }
                 self.lastPromptTokens = []
+                self.family = nil
+                self.hunyuanDialect = .startOfText
                 // ponytail: backend stays alive (ADR 0002); only weights are freed.
                 cont.resume()
             }
+        }
+    }
+
+    // MARK: - Round-trip seam (UTF-8 detokenisation regression test)
+
+    /// Token ids for `text` under the loaded vocabulary, without special tokens.
+    /// Internal so the test target can prove a byte-level split round-trips.
+    func tokenizeForTesting(_ text: String) throws -> [Int32] {
+        try queue.sync {
+            guard let model else { throw TranslationEngineError.notLoaded }
+            let vocab = llama_model_get_vocab(model)
+            return try tokenize(vocab, text, addSpecial: false)
+        }
+    }
+
+    /// Decode token ids through the same helper inference uses.
+    func detokenizeForTesting(_ tokens: [Int32]) throws -> String {
+        try queue.sync {
+            guard let model else { throw TranslationEngineError.notLoaded }
+            let vocab = llama_model_get_vocab(model)
+            return detokenize(vocab, tokens)
         }
     }
 
@@ -199,21 +285,19 @@ public final class LlamaEngine: TranslationEngine, @unchecked Sendable {
         llama_memory_clear(mem, true)
 
         var tokenized: [[llama_token]] = []
-        var families: [ModelFamily] = []
+        let family = try loadedFamily()
+        if family == .hunyuan, SamplingProfile.current == .modelCard {
+            throw TranslationEngineError.unavailable("hunyuan sampling is per-sequence")
+        }
         tokenized.reserveCapacity(items.count)
         for item in items {
-            let family = detectFamily(model)
-            if family == .hunyuan, SamplingProfile.current == .modelCard {
-                throw TranslationEngineError.unavailable("hunyuan sampling is per-sequence")
-            }
-            let prompt = renderPrompt(family, vocab: vocab, text: item.0, pair: item.1)
+            let prompt = renderPrompt(family, text: item.0, pair: item.1)
             let tokens = try tokenize(vocab, prompt)
             guard tokens.count < nCtxSeq else {
                 throw TranslationEngineError.unavailable(
                     "input too long for context (\(tokens.count) tokens, n_ctx_seq=\(nCtxSeq))")
             }
             tokenized.append(tokens)
-            families.append(family)
         }
 
         for seq in 0..<items.count {
@@ -265,28 +349,25 @@ public final class LlamaEngine: TranslationEngine, @unchecked Sendable {
             alive = next
         }
 
-        return zip(outputTokens, families).map { stripArtifacts(detokenize(vocab, $0), family: $1) }
+        return outputTokens.map { stripArtifacts(detokenize(vocab, $0), family: family) }
     }
 
-    private func detectFamily(_ model: OpaquePointer) -> ModelFamily {
-        let arch = llamaMeta(model, key: "general.architecture") ?? ""
-        let name = llamaMeta(model, key: "general.basename")
-            ?? llamaMeta(model, key: "general.name") ?? ""
-        if name.lowercased().contains("milmmt") { return .milmmt }
-        if arch.contains("hunyuan") { return .hunyuan }
-        if arch.hasPrefix("gemma4") { return .gemma4 }
-        return .gemma
+    /// The family classified at `load()`. Inference cannot run without a loaded model,
+    /// so a missing value is a programming error rather than a runtime condition.
+    private func loadedFamily() throws -> ModelFamily {
+        guard let family else {
+            throw TranslationEngineError.notLoaded
+        }
+        return family
     }
 
     private func renderPrompt(
-        _ family: ModelFamily, vocab: OpaquePointer?, text: String, pair: LanguagePair
+        _ family: ModelFamily, text: String, pair: LanguagePair
     ) -> String {
         switch family {
         case .hunyuan:
-            let bos = llama_vocab_bos(vocab)
-            let bosText = bos < 0 ? nil : llama_vocab_get_text(vocab, bos).map { String(cString: $0) }
             return PromptBuilder.hunyuan(
-                text: text, pair: pair, dialect: HunyuanDialect(bosToken: bosText))
+                text: text, pair: pair, dialect: hunyuanDialect)
         case .gemma4:
             return PromptBuilder.gemma4(text: text, pair: pair)
         case .milmmt:
@@ -296,11 +377,13 @@ public final class LlamaEngine: TranslationEngine, @unchecked Sendable {
         }
     }
 
-    private func tokenize(_ vocab: OpaquePointer?, _ prompt: String) throws -> [llama_token] {
+    private func tokenize(
+        _ vocab: OpaquePointer?, _ prompt: String, addSpecial: Bool = true
+    ) throws -> [llama_token] {
         var tokens = [llama_token](repeating: 0, count: prompt.utf8.count + 32)
         let nTokens = llama_tokenize(
             vocab, prompt, Int32(prompt.utf8.count),
-            &tokens, Int32(tokens.count), true, true)
+            &tokens, Int32(tokens.count), addSpecial, true)
         guard nTokens > 0 else {
             throw TranslationEngineError.unavailable("llama_tokenize returned \(nTokens)")
         }
@@ -353,6 +436,7 @@ public final class LlamaEngine: TranslationEngine, @unchecked Sendable {
         }
     }
 
+    /// Decode token pieces as one UTF-8 byte stream.
     private func detokenize(_ vocab: OpaquePointer?, _ outputTokens: [llama_token]) -> String {
         var output = ""
         var buf = [CChar](repeating: 0, count: 256)
@@ -371,38 +455,14 @@ public final class LlamaEngine: TranslationEngine, @unchecked Sendable {
         text: String,
         pair: LanguagePair
     ) throws -> String {
-        // Detect model family from metadata.
-        let arch = llamaMeta(model, key: "general.architecture") ?? ""
-        // MiLMMT is a Gemma 3 fine-tune, so it reports architecture "gemma3" while
-        // using a completely different, template-free prompt. Architecture cannot
-        // separate it from TranslateGemma — the name can.
-        let name = llamaMeta(model, key: "general.basename")
-            ?? llamaMeta(model, key: "general.name") ?? ""
-        let family: ModelFamily = name.lowercased().contains("milmmt") ? .milmmt
-            : arch.contains("hunyuan") ? .hunyuan
-            : arch.hasPrefix("gemma4") ? .gemma4
-            : .gemma
+        // Family and dialect are classified once in load() from GGUF metadata.
+        let family = try loadedFamily()
 
         // Get vocab pointer (b9878: tokenize/detokenize APIs take llama_vocab*).
         let vocab = llama_model_get_vocab(model)
 
         // Build prompt via the canonical PromptBuilder in core (shared with MLXEngine).
-        let prompt: String
-        switch family {
-        case .hunyuan:
-            // Hy-MT2-7B and Hy-MT2-1.8B ship different tokenizers; ask the model
-            // which one it speaks instead of assuming (see HunyuanDialect).
-            let bos = llama_vocab_bos(vocab)
-            let bosText = bos < 0 ? nil : llama_vocab_get_text(vocab, bos).map { String(cString: $0) }
-            prompt = PromptBuilder.hunyuan(
-                text: text, pair: pair, dialect: HunyuanDialect(bosToken: bosText))
-        case .gemma4:
-            prompt = PromptBuilder.gemma4(text: text, pair: pair)
-        case .milmmt:
-            prompt = PromptBuilder.milmmt(text: text, pair: pair)
-        case .gemma:
-            prompt = PromptBuilder.gemma(text: text, pair: pair)
-        }
+        let prompt = renderPrompt(family, text: text, pair: pair)
 
         // Tokenize (add_special=true: BOS handling follows model metadata).
         var tokens = [llama_token](repeating: 0, count: prompt.utf8.count + 32)
@@ -521,8 +581,19 @@ public final class LlamaEngine: TranslationEngine, @unchecked Sendable {
 
     // MARK: - Helpers
 
+    /// The GGUF metadata that selects a prompt dialect. The chat template alone can
+    /// exceed 256 bytes, so the buffer is sized for a full template rather than a short
+    /// scalar key.
+    private func metadata(of model: OpaquePointer) -> ModelMetadata {
+        let architecture = llamaMeta(model, key: "general.architecture") ?? ""
+        let name = llamaMeta(model, key: "general.basename")
+            ?? llamaMeta(model, key: "general.name") ?? ""
+        let template = llamaMeta(model, key: "tokenizer.chat_template")
+        return ModelMetadata(architecture: architecture, name: name, chatTemplate: template)
+    }
+
     private func llamaMeta(_ model: OpaquePointer, key: String) -> String? {
-        var buf = [CChar](repeating: 0, count: 256)
+        var buf = [CChar](repeating: 0, count: 8192)
         let n = llama_model_meta_val_str(model, key, &buf, buf.count)
         guard n > 0 else { return nil }
         return String(cString: buf)
@@ -532,11 +603,7 @@ public final class LlamaEngine: TranslationEngine, @unchecked Sendable {
         var out = s
         switch family {
         case .hunyuan:
-            for marker in ["<|extra_0|>", "<|startoftext|>",
-                           "<｜hy_Assistant｜>", "<｜hy_place▁holder▁no▁2｜>",
-                           "<｜hy_begin▁of▁sentence｜>"] {
-                out = out.replacingOccurrences(of: marker, with: "")
-            }
+            out = PromptBuilder.stripHunyuanArtifacts(out)
         case .gemma4:
             if let r = out.range(of: "<turn|>") { out = String(out[..<r.lowerBound]) }
             for marker in ["<|turn>model", "<|turn>user", "<|turn>", "<turn|>"] {
@@ -556,15 +623,6 @@ public final class LlamaEngine: TranslationEngine, @unchecked Sendable {
         }
         return out.trimmingCharacters(in: .whitespacesAndNewlines)
     }
-}
-
-/// Which prompt/stop-token convention a loaded GGUF speaks, derived from
-/// `general.architecture`.
-private enum ModelFamily {
-    case gemma      // TranslateGemma / Gemma 3: <start_of_turn> ... <end_of_turn>
-    case gemma4     // Gemma 4: <|turn>role ... <turn|>
-    case hunyuan    // Hy-MT2, either tokenizer (see HunyuanDialect)
-    case milmmt     // MiLMMT-46: no chat template, raw "Translate this from ..." 
 }
 
 // MARK: - Backend lifetime
@@ -587,6 +645,16 @@ private enum BackendLifetime {
 
 // MARK: - Stub (no llama.xcframework)
 
+public enum LlamaModelInspector {
+    public static func family(at path: String) throws -> ModelFamily {
+        guard FileManager.default.fileExists(atPath: path) else {
+            throw TranslationEngineError.unavailable("model file not found at \(path)")
+        }
+        throw TranslationEngineError.unavailable(
+            "llama.cpp not vendored — run scripts/build-llama-xcframework.sh")
+    }
+}
+
 /// llama.cpp engine stub used when vendor/llama.xcframework is absent.
 ///
 /// `load()` always throws `.unavailable` with a clear message so callers
@@ -597,6 +665,18 @@ public final class LlamaEngine: TranslationEngine {
 
     public init(modelPath: String) {
         self.modelPath = modelPath
+    }
+
+    // Round-trip seam kept in the stub so the test target compiles without the
+    // xcframework; the gated test skips when the real engine is absent.
+    func tokenizeForTesting(_ text: String) throws -> [Int32] {
+        throw TranslationEngineError.unavailable(
+            "llama.cpp not vendored — run scripts/build-llama-xcframework.sh")
+    }
+
+    func detokenizeForTesting(_ tokens: [Int32]) throws -> String {
+        throw TranslationEngineError.unavailable(
+            "llama.cpp not vendored — run scripts/build-llama-xcframework.sh")
     }
 
     public func load() async throws {

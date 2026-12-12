@@ -9,6 +9,9 @@ public struct PanelChrome: View {
     @Binding public var draft: String
     public var onQuit: () -> Void
     public var onToggleHTTPLoopback: (Bool) -> Void
+    public var onChooseModel: () -> Void
+    public var onUseDefaultModel: () -> Void
+    public var onSelectModelID: (String) -> Void
 
     @State private var historyOpen = false
     @State private var hoverButton = false
@@ -20,12 +23,18 @@ public struct PanelChrome: View {
         vm: AppViewModel,
         draft: Binding<String>,
         onQuit: @escaping () -> Void = {},
-        onToggleHTTPLoopback: @escaping (Bool) -> Void = { _ in }
+        onToggleHTTPLoopback: @escaping (Bool) -> Void = { _ in },
+        onChooseModel: @escaping () -> Void = {},
+        onUseDefaultModel: @escaping () -> Void = {},
+        onSelectModelID: @escaping (String) -> Void = { _ in }
     ) {
         self.vm = vm
         self._draft = draft
         self.onQuit = onQuit
         self.onToggleHTTPLoopback = onToggleHTTPLoopback
+        self.onChooseModel = onChooseModel
+        self.onUseDefaultModel = onUseDefaultModel
+        self.onSelectModelID = onSelectModelID
     }
 
     private var pickerLanguages: [AppLanguage] { AppLanguage.pickerLanguages() }
@@ -46,7 +55,13 @@ public struct PanelChrome: View {
                     }
                 }
                 historyButton
-                SettingsMenu(onQuit: onQuit, onToggleHTTPLoopback: onToggleHTTPLoopback)
+                SettingsMenu(
+                    onQuit: onQuit,
+                    onToggleHTTPLoopback: onToggleHTTPLoopback,
+                    onChooseModel: onChooseModel,
+                    onUseDefaultModel: onUseDefaultModel,
+                    onSelectModelID: onSelectModelID
+                )
             }
 
             IMESourceEditor(

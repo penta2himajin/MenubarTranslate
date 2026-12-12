@@ -10,7 +10,10 @@ The primary memory target is **8 GB unified memory**; 16 GB+ configurations are
 also supported with more permissive residency. Inference uses **Gemma 4 E2B
 (GGUF `q4_0`, Google's QAT build)** on a llama.cpp / Metal runtime, with a
 capability-gated fallback to Apple's on-device **Translation framework** when the
-app is under memory pressure. No second model ships (ADR 0009).
+app is under memory pressure. **Hy-MT3 1.8B** (`Q4_K_M`) is a first-class catalog
+alternative; the default is a single line in `ModelCatalog` and is provisional until
+ADR 0012 decides (its footprint and human-calibration checks are still open). Neither
+model is bundled — the fetch script installs one.
 
 Detailed design lives under `docs/`. Start with @docs/architecture.md and the ADRs
 in @docs/decisions/.
@@ -39,6 +42,7 @@ tests/           # swift-testing suite
 docs/            # architecture, ADRs (docs/decisions/), validation notes
 docs/decisions/  # ADRs — settled engineering judgements (English-only)
 git-hooks/       # pre-push hook (SwiftFormat + oxidtr-check)
+scripts/         # build-llama-xcframework.sh, fetch-model.sh, package-app.sh
 ```
 
 ## Development Setup
@@ -54,6 +58,10 @@ brew install swiftformat swiftlint
 
 # Build vendor/llama.xcframework (needed only for --engine llama):
 ./scripts/build-llama-xcframework.sh   # pins llama.cpp tag b9878; idempotent
+
+# Fetch a model into ~/Library/Application Support/MenubarTranslate/models:
+./scripts/fetch-model.sh               # catalog default (Gemma 4 E2B)
+./scripts/fetch-model.sh hy-mt3-1.8b   # Hy-MT3 1.8B Q4_K_M
 
 # oxidtr — needed only when models/core.als changes:
 cargo install --path ../oxidtr   # or ensure a local build is on PATH

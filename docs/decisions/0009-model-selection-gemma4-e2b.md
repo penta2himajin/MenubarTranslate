@@ -211,3 +211,22 @@ This does **not** reverse the Hy-MT2-1.8B rejection in this ADR, which rests on
 measured quality. It does remove the Community-License / territory argument as
 a reason not to consider Hy-MT2 weights for experiments or a future revisit.
 Gemma 4 E2B remains the shipping default.
+
+## Amendment (2026-12-12) — per-token UTF-8 decoding invalidated earlier Hy-MT transcripts
+
+`LlamaEngine` decoded every `llama_token_to_piece` result on its own with
+`String(bytes:encoding:.utf8)`. Hy-MT's byte-level tokenizer frequently splits one kanji
+across tokens; a partial piece is not valid UTF-8, so the character was silently dropped
+(マルチモーダル → マルチモル, 基本方針 → 基本方, のぞみ → ノミ). Both the single-sequence and
+batch decode paths shared the bug.
+
+The Hy-MT2 quality observations this ADR inherited from ADR 0008 — duplicated clauses,
+misspellings, mistranslated proper nouns, のぞみ→ノミ — are therefore **not reliable as
+recorded**; some are decoder artifacts, not model output. The fix accumulates token bytes
+and decodes once, with a failing-first round-trip test
+(`tests/Utf8DetokenizeTests.swift`). Any transcript used to decide a model default must be
+regenerated after this fix.
+
+This amendment does not reverse the Hy-MT2 rejection: it says the evidence for it must be
+re-measured under the fixed decoder before it is cited again. (The post-fix ノゾミ vs
+のぞみ choice is a model lexical/script preference, not a dropped byte.)
