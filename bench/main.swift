@@ -44,7 +44,7 @@ func makeEngine(for name: String, path: String) -> any TranslationEngine {
     switch name {
     case "gemma-mlx", "hymt-1.8b-mlx", "hymt-7b-mlx", "milmmt-1b-mlx", "milmmt-1b-mlx6":
         return MLXEngine(modelDirectory: path)
-    case "gemma-gguf", "hymt-7b-gguf":
+    case "gemma-gguf", "hymt-7b-gguf", "hymt3-1.8b-gguf", "gemma4-e2b-gguf", "milmmt-1b-gguf", "milmmt-4b-gguf":
         return LlamaEngine(modelPath: path)
     default:
         return LlamaEngine(modelPath: path)
@@ -200,7 +200,7 @@ report += "**llama.cpp pin:** b9878 | **mlx-swift-lm:** 3.31.4\n"
 // it — ADR 0008 compared families under different samplers precisely because this
 // was not recorded.
 report += "**llama.cpp n_ctx:** \(ProcessInfo.processInfo.environment["MBT_N_CTX"] ?? "4096")\n"
-report += "**Hy-MT2 sampling:** \(SamplingProfile.current == .greedy ? "greedy (MBT_SAMPLING=greedy)" : "model card (temp 0.7 / top-p 0.6)")\n\n"
+report += "**Hy-MT sampling:** \(SamplingProfile.current == .greedy ? "greedy (MBT_SAMPLING=greedy)" : "model card (Hy-MT3 1.8B/7B: temp 0.7 / top-p 0.6 / top-k 20 / rep 1.05)")\n\n"
 report += "## Summary\n\n"
 report += BenchFormatter.markdownTable(results)
 report += "\n## Transcripts\n\n"

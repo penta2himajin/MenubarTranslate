@@ -10,6 +10,7 @@ import Darwin
 import Synchronization
 import SwiftUI
 import Translation
+import UniformTypeIdentifiers
 import MenubarTranslateCore
 import MenubarTranslateUI
 import MTEngineLlama
@@ -162,6 +163,98 @@ final class AppState {
         }
     }
 
+    // MARK: - Choose Model… (ADR 0012)
+
+    /// User-intent checkpoint change. The picker only selects a local file; it never
+    /// touches the network, and the runtime evicts the current weights without loading
+    /// the replacement (ADR 0004).
+    func chooseModel() {
+        try? FileManager.default.createDirectory(
+            at: ModelPath.applicationSupportDirectory,
+            withIntermediateDirectories: true
+        )
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        if let gguf = UTType(filenameExtension: "gguf") {
+            panel.allowedContentTypes = [gguf]
+        } else {
+            panel.allowsOtherFileTypes = true
+        }
+        panel.directoryURL = ModelPath.applicationSupportDirectory
+        panel.title = "Choose GGUF Model"
+        panel.message =
+            "Select a .gguf file. Prompt templates are chosen automatically from model metadata."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        Task { await applyModelPath(url.path, persistCustom: true) }
+    }
+
+    /// Drop the override and return to the ADR 0010 default (Gemma 4 E2B).
+    func useDefaultModel() {
+        Task {
+            let path = ModelPath.llamaGGUF(ignoreCustomPreference: true)
+            await applyModelPath(path, persistCustom: false)
+            if FileManager.default.fileExists(atPath: path) {
+                ModelPreference.clear()
+            }
+        }
+    }
+
+    private func applyModelPath(_ path: String, persistCustom: Bool) async {
+        guard FileManager.default.fileExists(atPath: path) else {
+            presentModelAlert(
+                title: "Model Not Found",
+                message: "No file at \(path). Keeping the previous model."
+            )
+            return
+        }
+        // Reject an unclassifiable checkpoint before it is persisted: otherwise every
+        // relaunch would resolve to it and every translation would fail (ADR 0012).
+        do {
+            _ = try LlamaModelInspector.family(at: path)
+        } catch {
+            presentModelAlert(
+                title: "Unsupported Model",
+                message: error.localizedDescription
+            )
+            return
+        }
+        await runtime.replacePrimaryEngine(LlamaEngine(modelPath: path))
+        if persistCustom {
+            ModelPreference.setCustomPath(path)
+        }
+        AppLog.info(.model, "chosen", ["path": path])
+        FileHandle.standardError.write(Data("gguf=\(path)\n".utf8))
+    }
+
+    /// Install a catalog entry that the user selected from the menu. The catalog default
+    /// does not need an override; any other installed checkpoint is persisted as one.
+    func selectModel(id: String) {
+        Task {
+            guard let model = ModelCatalog.model(id: id) else { return }
+            let path = ModelPath.applicationSupportFile(for: model).path
+            guard FileManager.default.fileExists(atPath: path) else {
+                presentModelAlert(
+                    title: "\(model.name) Not Installed",
+                    message: "Run scripts/fetch-model.sh \(model.id) to install it at \(path)."
+                )
+                return
+            }
+            let isDefault = model.id == ModelCatalog.defaultModel.id
+            await applyModelPath(path, persistCustom: !isDefault)
+            if isDefault { ModelPreference.clear() }
+        }
+    }
+
+    private func presentModelAlert(title: String, message: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.alertStyle = .warning
+        alert.runModal()
+    }
+
     private func startHTTPLoopback() {
         guard httpServer == nil else { return }
         do {
@@ -217,7 +310,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
                 cap: appState.capHolder,
                 onToggleHTTPLoopback: { [appState] on in
                     appState.setHTTPLoopbackEnabled(on)
-                }
+                },
+                onChooseModel: { [appState] in appState.chooseModel() },
+                onUseDefaultModel: { [appState] in appState.useDefaultModel() },
+                onSelectModelID: { [appState] id in appState.selectModel(id: id) }
             )
         )
         host.sizingOptions = [.preferredContentSize]
@@ -269,6 +365,9 @@ struct ContentView: View {
     let box: SessionBox
     let cap: CapabilityHolder
     var onToggleHTTPLoopback: (Bool) -> Void
+    var onChooseModel: () -> Void
+    var onUseDefaultModel: () -> Void
+    var onSelectModelID: (String) -> Void
     /// Local so IME composition is not reset when `@Observable` snapshot/isBusy ticks.
     @State private var draft = ""
 
@@ -286,7 +385,10 @@ struct ContentView: View {
             vm: vm,
             draft: $draft,
             onQuit: quitProcess,
-            onToggleHTTPLoopback: onToggleHTTPLoopback
+            onToggleHTTPLoopback: onToggleHTTPLoopback,
+            onChooseModel: onChooseModel,
+            onUseDefaultModel: onUseDefaultModel,
+            onSelectModelID: onSelectModelID
         )
         .task { @MainActor in
             var ticksSinceProbe = 0

@@ -73,4 +73,11 @@ struct PromptBuilderTests {
             #expect(p.contains(instruction), "dialect \(dialect) lost the model-card instruction")
         }
     }
+
+    @Test func hunyuanArtifactStrippingCoversEveryPlaceholder() {
+        let raw = "<｜hy_begin▁of▁sentence｜>こんにちは<｜hy_place▁holder▁no▁2｜>"
+            + "<｜hy_place▁holder▁no▁8｜><｜hy_Assistant｜><|extra_0|>"
+        #expect(PromptBuilder.stripHunyuanArtifacts(raw) == "こんにちは")
+        #expect(PromptBuilder.stripHunyuanArtifacts("plain text") == "plain text")
+    }
 }

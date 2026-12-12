@@ -22,17 +22,26 @@ enum LoginItem {
 struct SettingsMenu: NSViewRepresentable {
     var onQuit: () -> Void
     var onToggleHTTPLoopback: (Bool) -> Void
+    var onChooseModel: () -> Void
+    var onUseDefaultModel: () -> Void
+    var onSelectModelID: (String) -> Void
 
     func makeNSView(context: Context) -> SettingsMenuNSView {
         let view = SettingsMenuNSView()
         view.onQuit = onQuit
         view.onToggleHTTPLoopback = onToggleHTTPLoopback
+        view.onChooseModel = onChooseModel
+        view.onUseDefaultModel = onUseDefaultModel
+        view.onSelectModelID = onSelectModelID
         return view
     }
 
     func updateNSView(_ view: SettingsMenuNSView, context: Context) {
         view.onQuit = onQuit
         view.onToggleHTTPLoopback = onToggleHTTPLoopback
+        view.onChooseModel = onChooseModel
+        view.onUseDefaultModel = onUseDefaultModel
+        view.onSelectModelID = onSelectModelID
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: SettingsMenuNSView, context: Context)
@@ -45,6 +54,9 @@ struct SettingsMenu: NSViewRepresentable {
 final class SettingsMenuNSView: NSView {
     var onQuit: () -> Void = {}
     var onToggleHTTPLoopback: (Bool) -> Void = { _ in }
+    var onChooseModel: () -> Void = {}
+    var onUseDefaultModel: () -> Void = {}
+    var onSelectModelID: (String) -> Void = { _ in }
 
     private let icon = NSImageView()
 
@@ -96,6 +108,54 @@ final class SettingsMenuNSView: NSView {
         menu.addItem(http)
         menu.addItem(.separator())
 
+        // The active checkpoint, then the catalog. Both entries are first-class: the
+        // default is `ModelCatalog.defaultModel`, not a Gemma-shaped assumption, and an
+        // uninstalled candidate is listed but disabled rather than hidden.
+        let active = NSMenuItem(
+            title: ModelPath.displayName(),
+            action: nil,
+            keyEquivalent: ""
+        )
+        active.isEnabled = false
+        menu.addItem(active)
+
+        let installed = NSMenuItem(title: "Installed Models", action: nil, keyEquivalent: "")
+        let installedSub = NSMenu()
+        let resolvedPath = ModelPath.llamaGGUF()
+        for model in ModelCatalog.all {
+            let path = ModelPath.applicationSupportFile(for: model).path
+            let item = NSMenuItem(
+                title: model.name,
+                action: #selector(selectModel(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = model.id
+            item.state = resolvedPath == path ? .on : .off
+            item.isEnabled = FileManager.default.fileExists(atPath: path)
+            installedSub.addItem(item)
+        }
+        installed.submenu = installedSub
+        menu.addItem(installed)
+
+        let choose = NSMenuItem(
+            title: "Choose Model…",
+            action: #selector(chooseModel),
+            keyEquivalent: ""
+        )
+        choose.target = self
+        menu.addItem(choose)
+
+        let useDefault = NSMenuItem(
+            title: "Use Default Model",
+            action: #selector(useDefaultModel),
+            keyEquivalent: ""
+        )
+        useDefault.target = self
+        useDefault.isEnabled = ModelPreference.hasCustomPath()
+        menu.addItem(useDefault)
+        menu.addItem(.separator())
+
         let quit = NSMenuItem(title: "Quit", action: #selector(quit), keyEquivalent: "q")
         quit.target = self
         menu.addItem(quit)
@@ -113,6 +173,19 @@ final class SettingsMenuNSView: NSView {
 
     @objc private func toggleHTTP() {
         onToggleHTTPLoopback(!LoopbackPreference.isEnabled())
+    }
+
+    @objc private func chooseModel() {
+        onChooseModel()
+    }
+
+    @objc private func useDefaultModel() {
+        onUseDefaultModel()
+    }
+
+    @objc private func selectModel(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        onSelectModelID(id)
     }
 
     @objc private func quit() {

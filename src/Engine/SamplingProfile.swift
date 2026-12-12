@@ -41,3 +41,32 @@ public enum SamplingProfile: Sendable {
         self = env == "greedy" ? .greedy : .modelCard
     }
 }
+
+/// One stage of a llama.cpp sampler chain, in application order.
+///
+/// Order is not interchangeable: HF `generate` applies
+/// repetition penalty → temperature → top-k → top-p, and applying temperature before
+/// the penalty (or top-p before top-k) changes which tokens survive. Keeping the order
+/// as data lets a test pin it without loading weights.
+public enum SamplerChainStep: Equatable, Sendable {
+    case penalties(lastN: Int32, repeatPenalty: Float, frequency: Float, presence: Float)
+    case temperature(Float)
+    case topK(Int32)
+    case topP(Float, minKeep: Int)
+    case distribution(seed: UInt32)
+}
+
+/// Hy-MT3-1.8B's published decoding recipe.
+///
+/// `docs/decisions/0012` and the model card specify temp 0.7 / top-p 0.6 / top-k 20 /
+/// repetition penalty 1.05. The chain matches HF's order so the measured output is the
+/// model as Tencent intends, not an artefact of sampler ordering.
+public enum HyMTSampling {
+    public static let modelCard18B: [SamplerChainStep] = [
+        .penalties(lastN: 64, repeatPenalty: 1.05, frequency: 0, presence: 0),
+        .temperature(0.7),
+        .topK(20),
+        .topP(0.6, minKeep: 1),
+        .distribution(seed: 0xCAFE),
+    ]
+}

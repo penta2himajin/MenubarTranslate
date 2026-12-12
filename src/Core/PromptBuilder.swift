@@ -80,6 +80,24 @@ public enum PromptBuilder {
             + text
     }
 
+    /// Remove Hy-MT control tokens from decoded output.
+    ///
+    /// Hy-MT3's tokenizer declares ~800 `<｜hy_place▁holder▁no▁N｜>` control tokens plus
+    /// turn/BOS/EOS markers. A short generation normally stops at EOS, but a stray
+    /// marker must never reach the user. Stripping the whole `<｜hy_…｜>` family is
+    /// safer than enumerating the handful that shipped with Hy-MT2.
+    public static func stripHunyuanArtifacts(_ s: String) -> String {
+        var out = s
+        for marker in ["<|extra_0|>", "<|startoftext|>", "<tool_sep>"] {
+            out = out.replacingOccurrences(of: marker, with: "")
+        }
+        while let start = out.range(of: "<｜hy_"),
+              let end = out.range(of: "｜>", range: start.upperBound..<out.endIndex) {
+            out.removeSubrange(start.lowerBound..<end.upperBound)
+        }
+        return out
+    }
+
     /// Hy-MT2 wire-format prompt (no system prompt).
     ///
     /// The instruction body is verbatim from the Hy-MT2 model card; only the
@@ -120,11 +138,18 @@ public enum HunyuanDialect: Sendable {
 
     /// Classify from the BOS token text reported by the loaded model
     /// (`llama_vocab_get_text(vocab, llama_vocab_bos(vocab))`, or `bos_token`
-    /// in `tokenizer_config.json`).
+    /// in `tokenizer_config.json`) and, when present, the checkpoint's own
+    /// `tokenizer.chat_template`.
     ///
-    /// Unknown or missing metadata falls back to `.startOfText`, the format
-    /// that shipped and is measured in ADR 0008.
-    public init(bosToken: String?) {
-        self = bosToken?.contains("hy_begin") == true ? .hyTurn : .startOfText
+    /// The template is a second signal because a renamed or re-cut checkpoint can
+    /// change its BOS token while keeping the turn markers. Unknown or missing
+    /// metadata falls back to `.startOfText`, the format that shipped and is
+    /// measured in ADR 0008.
+    public init(bosToken: String?, chatTemplate: String? = nil) {
+        let bos = bosToken?.lowercased() ?? ""
+        let template = chatTemplate?.lowercased() ?? ""
+        let hyTurn = bos.contains("hy_begin") || bos.contains("hy_user") || bos.contains("hy_assistant")
+            || template.contains("hy_user") || template.contains("hy_begin")
+        self = hyTurn ? .hyTurn : .startOfText
     }
 }

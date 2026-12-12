@@ -269,4 +269,12 @@ public final class AppRuntime {
     public func tick() async {
         await service.tick()
     }
+
+    /// Replace the primary translation engine (Choose Model…, ADR 0012). Evicts resident
+    /// weights first; the next `translate` loads the new engine. Never loads here, so the
+    /// ADR 0004 asymmetry is preserved.
+    public func replacePrimaryEngine(_ engine: any TranslationEngine) async {
+        await service.replaceEngine(engine)
+        onChange?(snapshot)
+    }
 }
